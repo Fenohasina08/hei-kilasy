@@ -1,6 +1,11 @@
 package hei.school;
 
+import java.time.Duration;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
+
+import hei.school.domain.FixedDeadline;
+import hei.school.domain.TimeLimit;
 
 public class Exercise {
 
@@ -66,5 +71,18 @@ public class Exercise {
 
     public void setDurationMinutes(Integer durationMinutes) {
         this.durationMinutes = durationMinutes;
+    }
+
+    public boolean hasTimeLimit() {
+        return durationMinutes != null;
+    }
+
+    /** An exercise has windows, instead of being a special kind of exercise: it can have both. */
+    public TimeLimit timeLimit(LocalDateTime startedAt) {
+        return new TimeLimit(startedAt, Duration.ofMinutes(durationMinutes));
+    }
+
+    public boolean isLate(LocalDateTime submittedAt) {
+        return deadline != null && new FixedDeadline(deadline).isLate(submittedAt);
     }
 }
