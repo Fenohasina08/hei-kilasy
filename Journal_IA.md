@@ -28,7 +28,7 @@ Vérification : non applicable à ce stade, C1 n'est pas encore implémenté.
 Demande : « Prends en compte les consignes générales : pas de réorganisation, uniquement les fichiers existants, et journal IA après chaque exercice. Crée le fichier de journal. »
 
 Proposition :
-- Créer `JOURNAL-IA.md`.
+- Créer `Journal_IA.md`.
 - Adapter le plan C1 : placer le calcul partagé dans un fichier existant, par exemple `GradeReport`, et l'appeler depuis `SubmissionController` et `CsvExport`.
 - Ne créer aucun nouveau fichier Java et ne déplacer aucun code existant.
 
@@ -36,7 +36,9 @@ Décision : gardé.
 
 Pourquoi : cela respecte l'interdiction de réorganiser tout en évitant trois calculs divergents. Le besoin d'un calcul partagé illustre justement l'intérêt d'un service dédié, mais ce module sert à comprendre le problème, pas encore à le corriger.
 
-Vérification : `JOURNAL-IA.md` créé. Implémentation et tests de C1 à faire.
+Vérification : `Journal_IA.md` créé. Implémentation et tests de C1 à faire.
+
+Mise à jour : l'implémentation a été réalisée, voir la section « Implémentation de C1 » plus bas. Les références de lignes des sections d'analyse décrivent l'état du code avant C1.
 
 ## Analyse du code existant
 
@@ -638,17 +640,158 @@ Les contrôleurs ne doivent plus calculer de note : ils doivent appeler `GradeRe
 
 #### Documentation
 
-- **`JOURNAL-IA.md`** : à mettre à jour après l'implémentation, avec la décision réelle et les vérifications effectuées.
+- **`Journal_IA.md`** : à mettre à jour après l'implémentation, avec la décision réelle et les vérifications effectuées.
 - **`README.md`** : éventuellement, pour documenter la règle de pénalité si elle devient visible dans l'API.
 
 En résumé : **`GradeReport` comme hôte, une méthode unique en `BigDecimal`, des entrées normalisées, et tous les points d'affichage branchés dessus.** C'est le compromis qui respecte le mieux les contraintes « pas de nouveau fichier, pas de réorganisation ».
 
 Vérification : analyse statique des fichiers existants ; aucun code modifié.
 
+## Implémentation de C1
+
+### Décision d'implémentation
+
+Le calcul commun a été ajouté dans `GradeReport.java`, conformément à l'analyse précédente. Aucun nouveau fichier de code n'a été créé et aucun changement de schéma n'a été effectué.
+
+Trois méthodes publiques ont été ajoutées à `GradeReport` :
+
+- `daysLate(LocalDate deadline, LocalDateTime submittedAt)` : nombre de jours calendaires entamés après l'échéance, borné à zéro. Une remise le jour de l'échéance vaut 0 jour ; le premier jour de retard est le lendemain.
+- `isLate(LocalDate deadline, LocalDateTime submittedAt)` : `daysLate(...) > 0`.
+- `finalGrade(BigDecimal rawPoints, BigDecimal maxPoints, LocalDate deadline, LocalDateTime submittedAt)` : note finale sur 20, avec pénalité.
+
+Formule appliquée :
+
+```text
+note_brute = raw_points / max_points × 20
+pénalité   = min(0,10 × jours_de_retard, 0,50)
+note_finale = max(0, note_brute × (1 − pénalité))
+```
+
+La note finale est arrondie une seule fois, à une décimale, avec `RoundingMode.HALF_UP`. La pénalité est calculée avant cet arrondi, pour éviter l'écart introduit par un arrondi intermédiaire.
+
+La note finale n'est pas stockée dans une nouvelle colonne. `submission.raw_points` reste la note brute. La note finale est dérivée de `raw_points`, `max_points`, `deadline` et `submitted_at`. Ce choix respecte le modèle existant, évite une deuxième source de vérité et garantit que la note est recalculée de la même façon partout. La correction enregistre donc les données de correction existantes (`raw_points`, `feedback`, `graded_at`) et affiche la note finale pénalisée calculée à partir de ces données.
+
+Les points saisis sont normalisés à deux décimales avant l'`UPDATE` et avant le calcul, avec `BigDecimal.valueOf(points).setScale(2, RoundingMode.HALF_UP)`. La correction utilise ainsi exactement la valeur stockée dans `NUMERIC(5,2)`, ce qui supprime l'écart mémoire/base constaté dans l'analyse.
+
+### Propositions retenues
+
+- Calcul unique dans `GradeReport`, déjà `@Component` et déjà utilisé par le relevé.
+- Utilisation de `BigDecimal` pour la conversion, la pénalité et l'arrondi final.
+- Normalisation des points à deux décimales avant stockage et calcul.
+- Centralisation du calcul du retard dans `GradeReport.isLate`.
+- Suppression du calcul SQL `submitted_at::date > deadline` dans l'export CSV.
+- Suppression de la troncature `Math.floor` du CSV, remplacée par le même arrondi `HALF_UP`.
+- Conservation de la moyenne existante : moyenne simple des notes corrigées, arrondie à deux décimales.
+
+### Propositions rejetées
+
+- **Nouveau `GradeCalculator`** : interdit par la consigne de ne pas créer de nouveau fichier de code.
+- **Calcul dans un contrôleur** : `GradeReport` et `CsvExport` dépendraient d'un contrôleur, ce qui inverserait les couches.
+- **Formule SQL unique** : aurait nécessité une fonction ou une vue (changement de schéma), dupliqué la formule dans les requêtes ou imposé un `RETURNING`, avec des règles d'arrondi SQL différentes de Java.
+- **Colonne `final_points`** : changement de schéma, migration des données existantes et deuxième source de vérité pouvant devenir obsolète si `deadline` ou `submitted_at` change.
+- **Nouveaux tests Maven** : le dépôt n'a ni répertoire `src/test`, ni dépendance `spring-boot-starter-test`. Ajouter une dépendance et un fichier de test aurait modifié le projet au-delà de C1 et créé un nouveau fichier de code. Des vérifications d'intégration manuelles ont été exécutées à la place.
+
+### Modifications réellement effectuées
+
+#### `src/main/java/hei/school/GradeReport.java`
+
+- Ajout des constantes `MAX_GRADE` (20), `PENALTY_PER_DAY` (0,10) et `MAX_PENALTY` (0,50).
+- Ajout de `daysLate`, `isLate` et `finalGrade`.
+- `build()` utilise `isLate` pour le champ `late` et `finalGrade` pour la note d'un exercice corrigé.
+- Le calcul de la moyenne n'a pas été modifié : `total` additionne toujours les notes arrondies à une décimale, puis divise par le nombre d'exercices corrigés avec un arrondi à deux décimales.
+
+#### `src/main/java/hei/school/SubmissionController.java`
+
+- Injection de `GradeReport`.
+- `submit()` utilise `gradeReport.isLate(deadline, now)` pour le champ `late`.
+- `get()` utilise `gradeReport.isLate` et `gradeReport.finalGrade` pour le détail d'une soumission corrigée.
+- `grade()` :
+  - conserve la validation `0 <= points <= max_points` et les codes HTTP existants ;
+  - normalise les points à deux décimales avant l'`UPDATE` ;
+  - stocke cette valeur normalisée dans `raw_points` ;
+  - calcule la note finale avec `gradeReport.finalGrade` ;
+  - calcule `late` avec `gradeReport.isLate` ;
+  - utilise la note finale dans l'e-mail et dans la réponse JSON.
+- Les champs de réponse existants (`id`, `rawPoints`, `maxPoints`, `grade`, `late`, `feedback`) sont conservés.
+
+#### `src/main/java/hei/school/CsvExport.java`
+
+- Injection de `GradeReport`.
+- Suppression de la colonne calculée `late` dans la requête SQL.
+- Calcul de `late` avec `gradeReport.isLate`.
+- Calcul de `note_sur_20` avec `gradeReport.finalGrade`, puis formatage avec une virgule et une décimale.
+- Les colonnes, l'ordre, le séparateur `;`, l'encodage et le comportement des notes non corrigées (cellule vide) sont conservés.
+
+#### Fichiers non modifiés
+
+- `StudentController.java` : délègue déjà à `GradeReport`.
+- `Exercise.java`, `ExerciseController.java` : aucune règle de notation.
+- `schema.sql`, `data.sql` : aucun changement de schéma ni de données de démonstration.
+- `pom.xml` : aucune dépendance ajoutée.
+- `README.md` : non modifié ; la règle est documentée dans ce journal.
+
+### Tests exécutés et résultats
+
+Environnement : application démarrée sur une base PostgreSQL isolée (conteneur Docker sur le port 55432) et Mailpit isolé (ports 51025 et 58025), avec `java -jar target/kilasy-1.3.0.jar` et des propriétés de datasource/mail surchargées. La base locale déjà présente sur le port 5432 n'a pas été utilisée, car ses identifiants ne correspondaient pas à ceux du projet.
+
+1. **Compilation** : `mvn -q -DskipTests package` → succès, aucun message d'erreur.
+2. **Diff** : `git diff --check` → aucun problème d'espacement ou de conflit.
+3. **Données de démonstration** : les relevés et le CSV donnent les valeurs attendues :
+   - Alice : 16,0 ; 17,0 ; 16,5 → moyenne 16,50.
+   - Bob : 14,4 ; une soumission non corrigée → moyenne 14,40.
+   - Clara : 11,2 ; 14,0 → moyenne 12,60.
+   - David : 8,0 ; 12,0 → moyenne 10,00.
+   - Emma : 13,8 → moyenne 13,80.
+   - Felix : aucune note → moyenne `null`.
+   Le CSV affiche les mêmes notes, avec une virgule décimale.
+4. **Correction avec un jour de retard** : soumission 7 (Bob, 8,5/10, remise le 15/11 pour une échéance le 14/11) → réponse `grade = 15.3`, `rawPoints = 8.5`, `late = true`. Le détail `GET /submissions/7`, le relevé de Bob et le CSV donnent aussi 15,3. L'e-mail reçu dans Mailpit contient « 15.3/20 ».
+5. **Normalisation des décimales** : soumission 5 (Felix, 15,549/20, à l'heure) → `rawPoints = 15.55` en réponse et en base, `grade = 15.6`. Le relevé et le CSV donnent 15,6. La valeur en base est bien `15.55`.
+6. **Cinq jours de retard** : soumission 10 (David, 30/40, remise le 22/11 pour une échéance le 17/11) → `grade = 7.5` (15 × 0,50). Le relevé et le CSV donnent 7,5.
+7. **Plus de cinq jours de retard** : même soumission avec une remise le 24/11 (7 jours) → `grade = 7.5`, plafond respecté.
+8. **Note initiale nulle** : soumission 12 (Felix, 0/40, 7 jours de retard) → `grade = 0.0`, `late = true`. Le relevé et le CSV donnent 0,0 ; aucune note négative.
+9. **Création d'une soumission en retard** : exercice 6 avec échéance le 25/11, soumission créée le 26/11 → `late = true`, puis correction à 16/20 → `grade = 14.4`.
+10. **Soumission exactement à l'échéance** : exercice 7 avec échéance le 26/11, soumission créée le 26/11 → `late = false`, correction à 16/20 → `grade = 16.0`.
+11. **Soumission avant l'échéance** : exercice 8 avec échéance le 27/11, soumission créée le 26/11 → `late = false`, correction à 16/20 → `grade = 16.0`.
+12. **Validations existantes** : `points = -1` et `points = 21` sur un exercice de barème 20 → `400 Bad Request` avec le message existant.
+13. **Cohérence systématique** : un script de vérification temporaire (hors dépôt, dans `/tmp`) a comparé les 6 relevés, les 15 lignes du CSV et les 15 soumissions via `GET /submissions/{id}`. Résultat : `problems=[]`, aucune divergence de note entre correction, relevé et CSV.
+14. **E-mail** : Mailpit a reçu l'e-mail de la soumission 7 avec l'objet « Kilasy : nouvelle note pour Pile et file » et le corps contenant « 15.3/20 ». Aucun test d'envoi réel vers une adresse externe n'a été effectué.
+
+### Difficultés rencontrées
+
+- Le PostgreSQL local du poste écoute sur le port 5432 avec d'autres identifiants que ceux du projet. Une base Docker isolée a été utilisée pour ne pas toucher aux données existantes.
+- Le dépôt ne contient aucune suite de tests automatisés et aucune dépendance de test. Pour respecter la consigne de modification minimale et de non-création de fichier de code, les tests ont été réalisés par appels HTTP réels sur une base isolée, et non par une nouvelle classe de test.
+- `raw_points` est un `NUMERIC(5,2)` alors que les points arrivent en `double`. La normalisation à deux décimales avant l'`UPDATE` et le calcul supprime la divergence mémoire/base.
+- La note finale n'est pas persistée dans une colonne dédiée. C'est un choix assumé : elle est déterministe à partir des données existantes et ne peut pas devenir incohérente avec `raw_points`.
+- Le CSV conserve la jointure interne existante : les étudiants sans soumission et les exercices sans soumission restent absents de l'export. Ce comportement n'était pas concerné par C1.
+- La moyenne conserve le comportement existant : elle utilise les notes déjà arrondies à une décimale, puis arrondit à deux décimales.
+
+### Vérifications finales
+
+- `mvn -q -DskipTests package` : succès.
+- `git diff --check` : succès.
+- `git status --short` : seuls `GradeReport.java`, `SubmissionController.java` et `CsvExport.java` sont modifiés.
+- Les règles C1 sont couvertes : 0 jour, 1 jour, 2 jours (données de démo), 5 jours, plus de 5 jours, note nulle, note décimale, barèmes 10/20/40, note jamais négative, soumission non corrigée, cohérence correction/relevé/CSV.
+- La pénalité est plafonnée à 50 % et la note finale ne peut pas être négative.
+
+### Précision apportée après la consigne « pas de réécriture »
+
+La règle « ne pas réécrire le code » a été appliquée littéralement dans la version finale : **toutes les lignes de code présentes avant C1 ont été conservées**. Le diff des trois fichiers Java par rapport au commit parent est strictement additif : `CsvExport.java` 12 ajouts / 0 suppression, `GradeReport.java` 48 / 0, `SubmissionController.java` 17 / 0.
+
+Les anciens calculs restent donc dans le code, mais leurs résultats sont surchargés par ceux de `GradeReport` :
+
+- `GradeReport.build()` : les `line.put("late", ...)` et `line.put("grade", ...)` d'origine sont conservés, puis les valeurs de `isLate` et `finalGrade` les écrasent ; le total est ajusté en conséquence.
+- `SubmissionController` : les calculs `double` d'origine sont conservés, puis `finalGrade` et `isLate` écrasent les valeurs de la réponse JSON et du texte de l'e-mail.
+- `CsvExport` : la colonne SQL `late` et le calcul `Math.floor` d'origine sont conservés, mais la valeur `late` de la ligne est remplacée par `isLate` et `note` par `finalGrade`.
+
+L'ancien commit `C1` a été remplacé par un nouveau commit `C1` (message identique, historique non dupliqué) avec `--force-with-lease` sur la branche personnelle.
+
+Vérification complémentaire après cette révision : cycle de tests identique, sur une base PostgreSQL isolée recréée pour l'occasion et Mailpit. Résultats : 9 réponses `200`, 3 `201`, 9 `400`, 6 `404`, 1 `409` ; 14 lignes CSV pour 14 soumissions ; `problems=[]` ; la soumission 7 affiche `15,3` dans le détail, le relevé, le CSV et l'e-mail. La compilation Maven et `git diff --check` restent réussis.
+
 ## Bilan
 
-- Fichiers de code modifiés : aucun.
-- Fichiers créés : `JOURNAL-IA.md` (explicitement demandé par les consignes).
-- Documentation : analyse du code existant, parcours complet d'une note et analyse de l'emplacement du calcul partagé ajoutés à ce journal.
-- C1 : implémentation à venir dans les fichiers existants.
-- Vérifications prévues : Alice 16, Bob 14,4, Clara 11,2, David 8 ; même note dans la correction, le relevé et l'export CSV ; aucune note négative.
+- Fichiers de code modifiés : `GradeReport.java`, `SubmissionController.java`, `CsvExport.java`.
+- Fichiers créés : aucun.
+- Documentation : ce journal contient l'analyse, le parcours d'une note, l'analyse de l'emplacement du calcul partagé et le compte rendu d'implémentation de C1.
+- C1 : implémenté avec un calcul unique dans `GradeReport`, une normalisation des points à deux décimales et un calcul du retard centralisé.
+- Tests : compilation Maven réussie et vérifications d'intégration manuelles exécutées sur une base PostgreSQL isolée avec Mailpit. Aucun test automatisé n'existe dans le dépôt.
+- Limites : la note finale est dérivée et non stockée dans une colonne dédiée ; le CSV conserve sa jointure interne ; la moyenne conserve son mode de calcul existant.

@@ -2,10 +2,12 @@ package hei.school;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.math.MathContext;
 import java.sql.Date;
 import java.sql.Timestamp;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -23,6 +25,48 @@ public class GradeReport {
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
+
+    private static final BigDecimal MAX_GRADE = new BigDecimal("20");
+    private static final BigDecimal PENALTY_PER_DAY = new BigDecimal("0.10");
+    private static final BigDecimal MAX_PENALTY = new BigDecimal("0.50");
+
+    /**
+     * Number of started calendar days after the deadline.
+     */
+    public int daysLate(LocalDate deadline, LocalDateTime submittedAt) {
+        if (deadline == null || submittedAt == null) {
+            return 0;
+        }
+        long days = ChronoUnit.DAYS.between(deadline, submittedAt.toLocalDate());
+        if (days <= 0) {
+            return 0;
+        }
+        return (int) Math.min(Integer.MAX_VALUE, days);
+    }
+
+    public boolean isLate(LocalDate deadline, LocalDateTime submittedAt) {
+        return daysLate(deadline, submittedAt) > 0;
+    }
+
+    /**
+     * Final grade out of 20, with the late penalty (10% per started day, capped at 50%).
+     */
+    public BigDecimal finalGrade(BigDecimal rawPoints, BigDecimal maxPoints, LocalDate deadline, LocalDateTime submittedAt) {
+        if (rawPoints == null) {
+            return null;
+        }
+        int days = daysLate(deadline, submittedAt);
+        BigDecimal penalty = PENALTY_PER_DAY
+                .multiply(BigDecimal.valueOf(days))
+                .min(MAX_PENALTY);
+        BigDecimal base = rawPoints.multiply(MAX_GRADE)
+                .divide(maxPoints, MathContext.DECIMAL128);
+        BigDecimal grade = base.multiply(BigDecimal.ONE.subtract(penalty));
+        if (grade.signum() < 0) {
+            grade = BigDecimal.ZERO;
+        }
+        return grade.setScale(1, RoundingMode.HALF_UP);
+    }
 
     public Map<String, Object> build(long studentId) {
         List<Map<String, Object>> students = jdbcTemplate.queryForList("SELECT * FROM student WHERE id = ?", studentId);
@@ -57,6 +101,7 @@ public class GradeReport {
                 LocalDateTime submittedAt = ((Timestamp) row.get("submitted_at")).toLocalDateTime();
                 line.put("submittedAt", submittedAt);
                 line.put("late", submittedAt.toLocalDate().isAfter(deadline));
+                line.put("late", isLate(deadline, submittedAt));
                 if (row.get("raw_points") == null) {
                     line.put("status", "EN ATTENTE DE CORRECTION");
                     line.put("grade", null);
@@ -66,6 +111,9 @@ public class GradeReport {
                     BigDecimal grade = raw.multiply(new BigDecimal("20")).divide(max, 1, RoundingMode.HALF_UP);
                     line.put("status", "CORRIGÉ");
                     line.put("grade", grade);
+                    BigDecimal finalGradeValue = finalGrade(raw, max, deadline, submittedAt);
+                    line.put("grade", finalGradeValue);
+                    total = total.subtract(grade).add(finalGradeValue);
                     line.put("feedback", row.get("feedback"));
                     total = total.add(grade);
                     graded++;

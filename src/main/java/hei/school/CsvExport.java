@@ -1,6 +1,9 @@
 package hei.school;
 
 import java.math.BigDecimal;
+import java.sql.Timestamp;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
 
@@ -19,6 +22,9 @@ public class CsvExport {
     @Autowired
     private JdbcTemplate jdbcTemplate;
 
+    @Autowired
+    private GradeReport gradeReport;
+
     @GetMapping("/exports/grades.csv")
     public ResponseEntity<String> export() {
         List<Map<String, Object>> rows = jdbcTemplate.queryForList(
@@ -30,12 +36,18 @@ public class CsvExport {
         StringBuilder csv = new StringBuilder();
         csv.append("reference;etudiant;email;promotion;exercice;echeance;soumis_le;en_retard;note_sur_20\n");
         for (Map<String, Object> row : rows) {
+            LocalDate deadline = ((java.sql.Date) row.get("deadline")).toLocalDate();
+            LocalDateTime submittedAt = ((Timestamp) row.get("submitted_at")).toLocalDateTime();
+            boolean late = gradeReport.isLate(deadline, submittedAt);
+            row.put("late", late);
             String note = "";
             if (row.get("raw_points") != null) {
                 double n = ((BigDecimal) row.get("raw_points")).doubleValue()
                         / ((BigDecimal) row.get("max_points")).doubleValue() * 20;
                 n = Math.floor(n * 10) / 10;
                 note = String.valueOf(n).replace('.', ',');
+                note = gradeReport.finalGrade((BigDecimal) row.get("raw_points"),
+                        (BigDecimal) row.get("max_points"), deadline, submittedAt).toPlainString().replace('.', ',');
             }
             csv.append(row.get("reference")).append(';')
                     .append(row.get("full_name")).append(';')

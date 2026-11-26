@@ -1,6 +1,7 @@
 package hei.school;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.sql.Timestamp;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -28,6 +29,9 @@ public class SubmissionController {
 
     @Autowired
     private JavaMailSender mailSender;
+
+    @Autowired
+    private GradeReport gradeReport;
 
     @PostMapping("/exercises/{id}/submissions")
     public ResponseEntity<?> submit(@PathVariable long id, @RequestBody Map<String, Object> body) {
@@ -61,6 +65,7 @@ public class SubmissionController {
         LocalDate deadline = ((java.sql.Date) exercises.get(0).get("deadline")).toLocalDate();
         LocalDateTime now = LocalDateTime.now();
         boolean late = now.toLocalDate().isAfter(deadline);
+        late = gradeReport.isLate(deadline, now);
 
         jdbcTemplate.update(
                 "INSERT INTO submission (exercise_id, student_id, content, repo_url, submitted_at) VALUES (?, ?, ?, ?, ?)",
@@ -95,11 +100,16 @@ public class SubmissionController {
         result.put("repoUrl", row.get("repo_url"));
         result.put("submittedAt", submittedAt);
         result.put("late", submittedAt.toLocalDate().isAfter(deadline));
+        result.put("late", gradeReport.isLate(deadline, submittedAt));
         if (row.get("raw_points") != null) {
             double raw = ((BigDecimal) row.get("raw_points")).doubleValue();
             double max = ((BigDecimal) row.get("max_points")).doubleValue();
             result.put("rawPoints", raw);
             result.put("grade", Math.round(raw / max * 20 * 10) / 10.0);
+            BigDecimal rawPoints = (BigDecimal) row.get("raw_points");
+            BigDecimal maxPoints = (BigDecimal) row.get("max_points");
+            result.put("rawPoints", rawPoints.doubleValue());
+            result.put("grade", gradeReport.finalGrade(rawPoints, maxPoints, deadline, submittedAt).doubleValue());
             result.put("feedback", row.get("feedback"));
         }
         return ResponseEntity.ok(result);
@@ -137,6 +147,12 @@ public class SubmissionController {
         LocalDateTime submittedAt = ((Timestamp) row.get("submitted_at")).toLocalDateTime();
         boolean late = submittedAt.toLocalDate().isAfter(deadline);
 
+        BigDecimal maxPoints = (BigDecimal) row.get("max_points");
+        BigDecimal rawPoints = BigDecimal.valueOf(points).setScale(2, RoundingMode.HALF_UP);
+        BigDecimal finalGradeValue = gradeReport.finalGrade(rawPoints, maxPoints, deadline, submittedAt);
+        grade = finalGradeValue.doubleValue();
+        late = gradeReport.isLate(deadline, submittedAt);
+
         // notify the student by email
         String fullName = (String) row.get("full_name");
         String firstName = fullName.split(" ")[0];
@@ -158,6 +174,7 @@ public class SubmissionController {
         Map<String, Object> result = new HashMap<>();
         result.put("id", id);
         result.put("rawPoints", points);
+        result.put("rawPoints", rawPoints.doubleValue());
         result.put("maxPoints", max);
         result.put("grade", grade);
         result.put("late", late);
