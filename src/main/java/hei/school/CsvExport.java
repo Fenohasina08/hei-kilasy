@@ -36,6 +36,9 @@ public class CsvExport {
         StringBuilder csv = new StringBuilder();
         csv.append("reference;etudiant;email;promotion;exercice;echeance;soumis_le;en_retard;note_sur_20\n");
         for (Map<String, Object> row : rows) {
+            if (row.get("deadline") == null) {
+                row.put("deadline", GradeReport.NO_DEADLINE);
+            }
             LocalDate deadline = ((java.sql.Date) row.get("deadline")).toLocalDate();
             LocalDateTime submittedAt = ((Timestamp) row.get("submitted_at")).toLocalDateTime();
             boolean late = gradeReport.isLate(deadline, submittedAt);

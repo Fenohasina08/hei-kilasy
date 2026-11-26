@@ -65,6 +65,24 @@ public class SubmissionController {
             return ResponseEntity.status(409).body(Map.of("error", "Cet étudiant a déjà soumis cet exercice"));
         }
 
+        if (exercises.get(0).get("deadline") == null) {
+            exercises.get(0).put("deadline", GradeReport.NO_DEADLINE);
+        }
+        Object durationValue = exercises.get(0).get("duration_minutes");
+        if (durationValue != null) {
+            List<Map<String, Object>> starts = jdbcTemplate.queryForList(
+                    "SELECT started_at FROM exercise_start WHERE exercise_id = ? AND student_id = ?", id, studentId);
+            if (starts.isEmpty()) {
+                return ResponseEntity.status(422).body(Map.of("error", "Vous devez démarrer cet exercice avant de soumettre"));
+            }
+            LocalDateTime startedAt = ((Timestamp) starts.get(0).get("started_at")).toLocalDateTime();
+            LocalDateTime cutoff = startedAt.plusMinutes(((Number) durationValue).intValue());
+            if (LocalDateTime.now().isAfter(cutoff)) {
+                return ResponseEntity.status(422).body(Map.of("error",
+                        "Délai expiré : la soumission devait être faite avant " + cutoff));
+            }
+        }
+
         LocalDate deadline = ((java.sql.Date) exercises.get(0).get("deadline")).toLocalDate();
         LocalDateTime now = LocalDateTime.now();
         boolean late = now.toLocalDate().isAfter(deadline);
@@ -92,6 +110,9 @@ public class SubmissionController {
             return ResponseEntity.status(404).body(Map.of("error", "Soumission introuvable"));
         }
         Map<String, Object> row = rows.get(0);
+        if (row.get("deadline") == null) {
+            row.put("deadline", GradeReport.NO_DEADLINE);
+        }
         LocalDate deadline = ((java.sql.Date) row.get("deadline")).toLocalDate();
         LocalDateTime submittedAt = ((Timestamp) row.get("submitted_at")).toLocalDateTime();
 
@@ -146,6 +167,9 @@ public class SubmissionController {
         // grade out of 20
         double grade = Math.round(points / max * 20 * 10) / 10.0;
 
+        if (row.get("deadline") == null) {
+            row.put("deadline", GradeReport.NO_DEADLINE);
+        }
         LocalDate deadline = ((java.sql.Date) row.get("deadline")).toLocalDate();
         LocalDateTime submittedAt = ((Timestamp) row.get("submitted_at")).toLocalDateTime();
         boolean late = submittedAt.toLocalDate().isAfter(deadline);

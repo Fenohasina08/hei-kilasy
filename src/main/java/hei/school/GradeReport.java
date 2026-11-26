@@ -7,6 +7,7 @@ import java.sql.Date;
 import java.sql.Timestamp;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.Duration;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -29,6 +30,8 @@ public class GradeReport {
     private static final BigDecimal MAX_GRADE = new BigDecimal("20");
     private static final BigDecimal PENALTY_PER_DAY = new BigDecimal("0.10");
     private static final BigDecimal MAX_PENALTY = new BigDecimal("0.50");
+
+    public static final Date NO_DEADLINE = Date.valueOf("9999-12-31");
 
     /**
      * Number of started calendar days after the deadline.
@@ -81,14 +84,30 @@ public class GradeReport {
                         + "ORDER BY e.deadline",
                 studentId);
 
+        List<Map<String, Object>> timedRows = jdbcTemplate.queryForList(
+                "SELECT e.title, e.duration_minutes, es.started_at FROM exercise e "
+                        + "LEFT JOIN exercise_start es ON es.exercise_id = e.id AND es.student_id = ? "
+                        + "WHERE e.duration_minutes IS NOT NULL",
+                studentId);
+        Map<String, Map<String, Object>> timedByTitle = new LinkedHashMap<>();
+        for (Map<String, Object> timedRow : timedRows) {
+            timedByTitle.put((String) timedRow.get("title"), timedRow);
+        }
+
         List<Map<String, Object>> lines = new ArrayList<>();
         BigDecimal total = BigDecimal.ZERO;
         int graded = 0;
         for (Map<String, Object> row : rows) {
             Map<String, Object> line = new LinkedHashMap<>();
+            if (row.get("deadline") == null) {
+                row.put("deadline", NO_DEADLINE);
+            }
             LocalDate deadline = ((Date) row.get("deadline")).toLocalDate();
             line.put("exercise", row.get("title"));
             line.put("deadline", deadline);
+            if (NO_DEADLINE.toLocalDate().equals(deadline)) {
+                line.put("deadline", null);
+            }
 
             if (row.get("submission_id") == null) {
                 if (deadline.isBefore(LocalDate.now())) {
@@ -119,6 +138,20 @@ public class GradeReport {
                     graded++;
                 }
             }
+            Map<String, Object> timed = timedByTitle.get(row.get("title"));
+            if (timed != null) {
+                line.put("durationMinutes", timed.get("duration_minutes"));
+                if (timed.get("started_at") != null) {
+                    LocalDateTime startedAt = ((Timestamp) timed.get("started_at")).toLocalDateTime();
+                    LocalDateTime end = (LocalDateTime) line.get("submittedAt");
+                    if (end == null) {
+                        end = LocalDateTime.now();
+                    }
+                    long seconds = Math.max(0, Duration.between(startedAt, end).getSeconds());
+                    line.put("timeUsedSeconds", seconds);
+                    line.put("timeUsed", formatTimeUsed(seconds));
+                }
+            }
             lines.add(line);
         }
 
@@ -130,5 +163,11 @@ public class GradeReport {
         report.put("exercises", lines);
         report.put("average", graded == 0 ? null : total.divide(new BigDecimal(graded), 2, RoundingMode.HALF_UP));
         return report;
+    }
+
+    private String formatTimeUsed(long seconds) {
+        long minutes = seconds / 60;
+        long rest = seconds % 60;
+        return minutes + " min " + rest + " s";
     }
 }
