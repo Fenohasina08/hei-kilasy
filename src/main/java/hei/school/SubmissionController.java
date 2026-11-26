@@ -33,6 +33,9 @@ public class SubmissionController {
     @Autowired
     private GradeReport gradeReport;
 
+    @Autowired
+    private GradeNotifier gradeNotifier;
+
     @PostMapping("/exercises/{id}/submissions")
     public ResponseEntity<?> submit(@PathVariable long id, @RequestBody Map<String, Object> body) {
         if (body.get("studentId") == null) {
@@ -170,6 +173,13 @@ public class SubmissionController {
         message.setText(text);
         mailSender.send(message);
         System.out.println("Email de note envoyé à " + row.get("email"));
+
+        // SMS notification through the abstraction: a provider failure must not undo the published grade.
+        try {
+            gradeNotifier.notifyGrade((String) row.get("phone"), title, finalGradeValue);
+        } catch (Exception e) {
+            System.out.println("Échec de l'envoi du SMS : " + e.getMessage());
+        }
 
         Map<String, Object> result = new HashMap<>();
         result.put("id", id);
