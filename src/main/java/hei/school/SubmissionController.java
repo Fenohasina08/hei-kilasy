@@ -1,19 +1,20 @@
 package hei.school;
 
 import java.math.BigDecimal;
-import java.math.RoundingMode;
-import java.sql.Timestamp;
-import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+
+import hei.school.application.ExerciseRepository;
+import hei.school.application.GradingService;
+import hei.school.application.StudentRepository;
+import hei.school.application.SubmissionRepository;
+import hei.school.domain.Submission;
+import hei.school.domain.SubmissionWindow;
 
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
-import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.mail.SimpleMailMessage;
-import org.springframework.mail.javamail.JavaMailSender;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -25,16 +26,16 @@ import org.springframework.web.bind.annotation.RestController;
 public class SubmissionController {
 
     @Autowired
-    private JdbcTemplate jdbcTemplate;
+    private SubmissionRepository submissions;
 
     @Autowired
-    private JavaMailSender mailSender;
+    private ExerciseRepository exerciseRepository;
 
     @Autowired
-    private GradeReport gradeReport;
+    private StudentRepository students;
 
     @Autowired
-    private GradeNotifier gradeNotifier;
+    private GradingService gradingService;
 
     @PostMapping("/exercises/{id}/submissions")
     public ResponseEntity<?> submit(@PathVariable long id, @RequestBody Map<String, Object> body) {
@@ -51,47 +52,34 @@ public class SubmissionController {
             return ResponseEntity.badRequest().body(Map.of("error", "Le lien doit pointer vers GitHub"));
         }
 
-        List<Map<String, Object>> exercises = jdbcTemplate.queryForList("SELECT * FROM exercise WHERE id = ?", id);
-        if (exercises.isEmpty()) {
+        Optional<Exercise> exercise = exerciseRepository.findById(id);
+        if (exercise.isEmpty()) {
             return ResponseEntity.status(404).body(Map.of("error", "Exercice introuvable"));
         }
-        List<Map<String, Object>> students = jdbcTemplate.queryForList("SELECT * FROM student WHERE id = ?", studentId);
-        if (students.isEmpty()) {
+        if (students.findById(studentId).isEmpty()) {
             return ResponseEntity.status(404).body(Map.of("error", "Étudiant introuvable"));
         }
-        Integer already = jdbcTemplate.queryForObject(
-                "SELECT count(*) FROM submission WHERE exercise_id = ? AND student_id = ?", Integer.class, id, studentId);
-        if (already != null && already > 0) {
+        if (submissions.exists(id, studentId)) {
             return ResponseEntity.status(409).body(Map.of("error", "Cet étudiant a déjà soumis cet exercice"));
         }
 
-        if (exercises.get(0).get("deadline") == null) {
-            exercises.get(0).put("deadline", GradeReport.NO_DEADLINE);
-        }
-        Object durationValue = exercises.get(0).get("duration_minutes");
-        if (durationValue != null) {
-            List<Map<String, Object>> starts = jdbcTemplate.queryForList(
-                    "SELECT started_at FROM exercise_start WHERE exercise_id = ? AND student_id = ?", id, studentId);
-            if (starts.isEmpty()) {
-                return ResponseEntity.status(422).body(Map.of("error", "Vous devez démarrer cet exercice avant de soumettre"));
-            }
-            LocalDateTime startedAt = ((Timestamp) starts.get(0).get("started_at")).toLocalDateTime();
-            LocalDateTime cutoff = startedAt.plusMinutes(((Number) durationValue).intValue());
-            if (LocalDateTime.now().isAfter(cutoff)) {
-                return ResponseEntity.status(422).body(Map.of("error",
-                        "Délai expiré : la soumission devait être faite avant " + cutoff));
-            }
-        }
-
-        LocalDate deadline = ((java.sql.Date) exercises.get(0).get("deadline")).toLocalDate();
         LocalDateTime now = LocalDateTime.now();
-        boolean late = now.toLocalDate().isAfter(deadline);
-        late = gradeReport.isLate(deadline, now);
+        if (exercise.get().hasTimeLimit()) {
+            Optional<LocalDateTime> startedAt = exerciseRepository.findStart(id, studentId);
+            if (startedAt.isEmpty()) {
+                return ResponseEntity.status(422).body(Map.of("error",
+                        "Cet exercice est minuté : démarrez-le avec POST /exercises/" + id + "/start avant de soumettre"));
+            }
+            SubmissionWindow timeLimit = exercise.get().timeLimit(startedAt.get());
+            if (timeLimit.isLate(now)) {
+                return ResponseEntity.status(422).body(Map.of("error",
+                        "Temps écoulé : l'exercice durait " + exercise.get().getDurationMinutes() + " minutes et a été démarré à "
+                                + startedAt.get()));
+            }
+        }
+        boolean late = exercise.get().isLate(now);
 
-        jdbcTemplate.update(
-                "INSERT INTO submission (exercise_id, student_id, content, repo_url, submitted_at) VALUES (?, ?, ?, ?, ?)",
-                id, studentId, content, repoUrl, Timestamp.valueOf(now));
-        Long submissionId = jdbcTemplate.queryForObject("SELECT max(id) FROM submission", Long.class);
+        long submissionId = submissions.create(id, studentId, content, repoUrl, now);
 
         Map<String, Object> result = new HashMap<>();
         result.put("id", submissionId);
@@ -103,38 +91,24 @@ public class SubmissionController {
 
     @GetMapping("/submissions/{id}")
     public ResponseEntity<?> get(@PathVariable long id) {
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList(
-                "SELECT s.*, e.title, e.deadline, e.max_points FROM submission s JOIN exercise e ON e.id = s.exercise_id WHERE s.id = ?",
-                id);
-        if (rows.isEmpty()) {
+        Optional<Submission> found = submissions.findById(id);
+        if (found.isEmpty()) {
             return ResponseEntity.status(404).body(Map.of("error", "Soumission introuvable"));
         }
-        Map<String, Object> row = rows.get(0);
-        if (row.get("deadline") == null) {
-            row.put("deadline", GradeReport.NO_DEADLINE);
-        }
-        LocalDate deadline = ((java.sql.Date) row.get("deadline")).toLocalDate();
-        LocalDateTime submittedAt = ((Timestamp) row.get("submitted_at")).toLocalDateTime();
+        Submission submission = found.get();
 
         Map<String, Object> result = new HashMap<>();
-        result.put("id", row.get("id"));
-        result.put("exercise", row.get("title"));
-        result.put("studentId", row.get("student_id"));
-        result.put("content", row.get("content"));
-        result.put("repoUrl", row.get("repo_url"));
-        result.put("submittedAt", submittedAt);
-        result.put("late", submittedAt.toLocalDate().isAfter(deadline));
-        result.put("late", gradeReport.isLate(deadline, submittedAt));
-        if (row.get("raw_points") != null) {
-            double raw = ((BigDecimal) row.get("raw_points")).doubleValue();
-            double max = ((BigDecimal) row.get("max_points")).doubleValue();
-            result.put("rawPoints", raw);
-            result.put("grade", Math.round(raw / max * 20 * 10) / 10.0);
-            BigDecimal rawPoints = (BigDecimal) row.get("raw_points");
-            BigDecimal maxPoints = (BigDecimal) row.get("max_points");
-            result.put("rawPoints", rawPoints.doubleValue());
-            result.put("grade", gradeReport.finalGrade(rawPoints, maxPoints, deadline, submittedAt).doubleValue());
-            result.put("feedback", row.get("feedback"));
+        result.put("id", submission.id());
+        result.put("exercise", submission.exerciseTitle());
+        result.put("studentId", submission.student().id());
+        result.put("content", submission.content());
+        result.put("repoUrl", submission.repoUrl());
+        result.put("submittedAt", submission.submittedAt());
+        result.put("late", submission.isLate());
+        if (submission.isGraded()) {
+            result.put("rawPoints", submission.rawPoints().doubleValue());
+            result.put("grade", submission.grade().doubleValue());
+            result.put("feedback", submission.feedback());
         }
         return ResponseEntity.ok(result);
     }
@@ -147,71 +121,23 @@ public class SubmissionController {
         double points = ((Number) body.get("points")).doubleValue();
         String feedback = (String) body.get("feedback");
 
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList(
-                "SELECT s.*, e.title, e.deadline, e.max_points, st.full_name, st.email, st.phone "
-                        + "FROM submission s JOIN exercise e ON e.id = s.exercise_id JOIN student st ON st.id = s.student_id "
-                        + "WHERE s.id = ?",
-                id);
-        if (rows.isEmpty()) {
+        Optional<Submission> found = submissions.findById(id);
+        if (found.isEmpty()) {
             return ResponseEntity.status(404).body(Map.of("error", "Soumission introuvable"));
         }
-        Map<String, Object> row = rows.get(0);
-        double max = ((BigDecimal) row.get("max_points")).doubleValue();
-        if (points < 0 || points > max) {
-            return ResponseEntity.badRequest().body(Map.of("error", "Les points doivent être entre 0 et " + max));
-        }
-
-        jdbcTemplate.update("UPDATE submission SET raw_points = ?, feedback = ?, graded_at = now() WHERE id = ?",
-                points, feedback, id);
-
-        // grade out of 20
-        double grade = Math.round(points / max * 20 * 10) / 10.0;
-
-        if (row.get("deadline") == null) {
-            row.put("deadline", GradeReport.NO_DEADLINE);
-        }
-        LocalDate deadline = ((java.sql.Date) row.get("deadline")).toLocalDate();
-        LocalDateTime submittedAt = ((Timestamp) row.get("submitted_at")).toLocalDateTime();
-        boolean late = submittedAt.toLocalDate().isAfter(deadline);
-
-        BigDecimal maxPoints = (BigDecimal) row.get("max_points");
-        BigDecimal rawPoints = BigDecimal.valueOf(points).setScale(2, RoundingMode.HALF_UP);
-        BigDecimal finalGradeValue = gradeReport.finalGrade(rawPoints, maxPoints, deadline, submittedAt);
-        grade = finalGradeValue.doubleValue();
-        late = gradeReport.isLate(deadline, submittedAt);
-
-        // notify the student by email
-        String fullName = (String) row.get("full_name");
-        String firstName = fullName.split(" ")[0];
-        String title = (String) row.get("title");
-        SimpleMailMessage message = new SimpleMailMessage();
-        message.setFrom("notes@kilasy.test");
-        message.setTo((String) row.get("email"));
-        message.setSubject("Kilasy : nouvelle note pour " + title);
-        String text = "Bonjour " + firstName + ",\n\n"
-                + "Ta note pour « " + title + " » est disponible : " + grade + "/20.\n";
-        if (feedback != null && !feedback.isBlank()) {
-            text += "\nCommentaire de l'enseignant : " + feedback + "\n";
-        }
-        text += "\nL'équipe Kilasy";
-        message.setText(text);
-        mailSender.send(message);
-        System.out.println("Email de note envoyé à " + row.get("email"));
-
-        // SMS notification through the abstraction: a provider failure must not undo the published grade.
+        Submission graded;
         try {
-            gradeNotifier.notifyGrade((String) row.get("phone"), title, finalGradeValue);
-        } catch (Exception e) {
-            System.out.println("Échec de l'envoi du SMS : " + e.getMessage());
+            graded = gradingService.grade(found.get(), BigDecimal.valueOf(points), feedback);
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
         }
 
         Map<String, Object> result = new HashMap<>();
         result.put("id", id);
         result.put("rawPoints", points);
-        result.put("rawPoints", rawPoints.doubleValue());
-        result.put("maxPoints", max);
-        result.put("grade", grade);
-        result.put("late", late);
+        result.put("maxPoints", graded.maxPoints().doubleValue());
+        result.put("grade", graded.grade().doubleValue());
+        result.put("late", graded.isLate());
         result.put("feedback", feedback);
         return ResponseEntity.ok(result);
     }
